@@ -12,16 +12,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Build driver
-        shell: cmd
+      - name: Find WDK and build driver
+        shell: powershell
         run: |
-          msbuild driver.vcxproj /p:Configuration=Release /p:Platform=x64
+          # Find the WDK include/lib directories
+          $kitsRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $wdkVersion = (Get-ChildItem "$kitsRoot\Include" | Where-Object { Test-Path "$_\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+
+          if (-not $wdkVersion) {
+            Write-Error "WDK not found on this runner"
+            exit 1
+          }
+
+          Write-Host "Found WDK version: $wdkVersion"
+
+          $kmInclude = "$kitsRoot\Include\$wdkVersion\km"
+          $sharedInclude = "$kitsRoot\Include\$wdkVersion\shared"
+          $crtInclude = "$kitsRoot\Include\$wdkVersion\km\crt"
+          $kmLib = "$kitsRoot\Lib\$wdkVersion\km\x64"
+
+          # Find VS cl.exe for x64
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $clPath = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $msvcDir = Split-Path (Split-Path (Split-Path $clPath.FullName))
+          $msvcInclude = "$msvcDir\include"
+          $msvcLib = "$msvcDir\lib\x64"
+
+          # Also need the ucrt for some headers
+          $ucrtInclude = "$kitsRoot\Include\$wdkVersion\ucrt"
+          $ucrtLib = "$kitsRoot\Lib\$wdkVersion\ucrt\x64"
+
+          Write-Host "CL: $($clPath.FullName)"
+          Write-Host "KM Include: $kmInclude"
+
+          $env:PATH = (Split-Path $clPath.FullName) + ";" + $env:PATH
+
+          New-Item -ItemType Directory -Force -Path "out" | Out-Null
+
+          # Compile
+          & cl.exe /c /kernel /Zi /W4 /O2 `
+            /D _AMD64_ /D AMD64 /D _KERNEL_MODE /D NTDDI_VERSION=0x0A000000 /D _WIN32_WINNT=0x0A00 `
+            /I "$kmInclude" /I "$sharedInclude" /I "$crtInclude" /I "$msvcInclude" /I "$ucrtInclude" `
+            /Fo"out\driver.obj" `
+            driver.c
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Link
+          $linkPath = Join-Path (Split-Path $clPath.FullName) "link.exe"
+          & $linkPath `
+            /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
+            /OUT:"out\MemReader.sys" `
+            /LIBPATH:"$kmLib" /LIBPATH:"$msvcLib" /LIBPATH:"$ucrtLib" `
+            ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib `
+            "out\driver.obj"
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "Build succeeded: out\MemReader.sys"
 
       - name: Upload .sys artifact
         uses: actions/upload-artifact@v4
         with:
           name: MemReader-x64
-          path: x64/Release/*.sys
+          path: out/MemReader.sys
