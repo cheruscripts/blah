@@ -1,0 +1,24 @@
+name: Build Driver
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build driver
+        shell: cmd
+        run: |
+          msbuild driver.vcxproj /p:Configuration=Release /p:Platform=x64
+
+      - name: Upload .sys artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MemReader-x64
+          path: x64/Release/*.sys
