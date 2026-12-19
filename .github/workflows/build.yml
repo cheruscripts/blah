@@ -12,55 +12,69 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find WDK and build driver
+      - name: Install WDK
         shell: powershell
         run: |
-          # Find the WDK include/lib directories
+          # Install the WDK (headers + libs only, no VS integration needed)
+          $wdkUrl = "https://go.microsoft.com/fwlink/?linkid=2272234"
+          $installer = "$env:TEMP\wdksetup.exe"
+          Write-Host "Downloading WDK..."
+          Invoke-WebRequest -Uri $wdkUrl -OutFile $installer -UseBasicParsing
+          Write-Host "Installing WDK (headers and libs)..."
+          Start-Process -FilePath $installer -ArgumentList "/quiet", "/norestart", "/features", "+" -Wait
+          Write-Host "WDK installed."
+
+      - name: Build driver
+        shell: powershell
+        run: |
           $kitsRoot = "C:\Program Files (x86)\Windows Kits\10"
           $wdkVersion = (Get-ChildItem "$kitsRoot\Include" | Where-Object { Test-Path "$_\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
 
           if (-not $wdkVersion) {
-            Write-Error "WDK not found on this runner"
+            Write-Host "Searching for ntddk.h anywhere on disk..."
+            Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Recurse -Filter "ntddk.h" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName }
+            Write-Error "WDK km headers not found"
             exit 1
           }
 
-          Write-Host "Found WDK version: $wdkVersion"
+          Write-Host "WDK version: $wdkVersion"
 
-          $kmInclude = "$kitsRoot\Include\$wdkVersion\km"
+          $kmInclude     = "$kitsRoot\Include\$wdkVersion\km"
           $sharedInclude = "$kitsRoot\Include\$wdkVersion\shared"
-          $crtInclude = "$kitsRoot\Include\$wdkVersion\km\crt"
-          $kmLib = "$kitsRoot\Lib\$wdkVersion\km\x64"
+          $crtInclude    = "$kitsRoot\Include\$wdkVersion\km\crt"
+          $ucrtInclude   = "$kitsRoot\Include\$wdkVersion\ucrt"
+          $kmLib         = "$kitsRoot\Lib\$wdkVersion\km\x64"
+          $ucrtLib       = "$kitsRoot\Lib\$wdkVersion\ucrt\x64"
 
-          # Find VS cl.exe for x64
+          # Find VS cl.exe
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $clPath = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-          $msvcDir = Split-Path (Split-Path (Split-Path $clPath.FullName))
-          $msvcInclude = "$msvcDir\include"
-          $msvcLib = "$msvcDir\lib\x64"
+          $toolDir = Split-Path $clPath.FullName
+          $msvcRoot = Split-Path (Split-Path (Split-Path $clPath.FullName))
+          $msvcInclude = "$msvcRoot\include"
+          $msvcLib     = "$msvcRoot\lib\x64"
 
-          # Also need the ucrt for some headers
-          $ucrtInclude = "$kitsRoot\Include\$wdkVersion\ucrt"
-          $ucrtLib = "$kitsRoot\Lib\$wdkVersion\ucrt\x64"
+          Write-Host "CL:           $($clPath.FullName)"
+          Write-Host "KM Include:   $kmInclude"
+          Write-Host "MSVC Include: $msvcInclude"
 
-          Write-Host "CL: $($clPath.FullName)"
-          Write-Host "KM Include: $kmInclude"
-
-          $env:PATH = (Split-Path $clPath.FullName) + ";" + $env:PATH
+          $env:PATH = "$toolDir;$env:PATH"
 
           New-Item -ItemType Directory -Force -Path "out" | Out-Null
 
           # Compile
           & cl.exe /c /kernel /Zi /W4 /O2 `
-            /D _AMD64_ /D AMD64 /D _KERNEL_MODE /D NTDDI_VERSION=0x0A000000 /D _WIN32_WINNT=0x0A00 `
-            /I "$kmInclude" /I "$sharedInclude" /I "$crtInclude" /I "$msvcInclude" /I "$ucrtInclude" `
+            /D _AMD64_ /D AMD64 /D _KERNEL_MODE `
+            /D NTDDI_VERSION=0x0A000000 /D _WIN32_WINNT=0x0A00 `
+            /I "$kmInclude" /I "$sharedInclude" /I "$crtInclude" `
+            /I "$msvcInclude" /I "$ucrtInclude" `
             /Fo"out\driver.obj" `
             driver.c
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Link
-          $linkPath = Join-Path (Split-Path $clPath.FullName) "link.exe"
-          & $linkPath `
+          & "$toolDir\link.exe" `
             /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry `
             /OUT:"out\MemReader.sys" `
             /LIBPATH:"$kmLib" /LIBPATH:"$msvcLib" /LIBPATH:"$ucrtLib" `
@@ -70,6 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host "Build succeeded: out\MemReader.sys"
+          Get-Item "out\MemReader.sys" | Select-Object Name, Length
 
       - name: Upload .sys artifact
         uses: actions/upload-artifact@v4
