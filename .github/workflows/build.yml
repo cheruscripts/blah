@@ -28,7 +28,7 @@ jobs:
         shell: powershell
         run: |
           $kitsRoot = "C:\Program Files (x86)\Windows Kits\10"
-          $wdkVersion = (Get-ChildItem "$kitsRoot\Include" | Where-Object { Test-Path "$_\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $wdkVersion = (Get-ChildItem "$kitsRoot\Include" | Where-Object { Test-Path (Join-Path $_.FullName "km\ntddk.h") } | Sort-Object Name -Descending | Select-Object -First 1).Name
 
           if (-not $wdkVersion) {
             Write-Host "Searching for ntddk.h anywhere on disk..."
